@@ -4929,6 +4929,7 @@ const AiSettingsPage = ({ stores, aiSettings }) => {
     const [models, setModels] = useState([]);
     const [isTesting, setIsTesting] = useState(false);
     const [testResult, setTestResult] = useState(null);
+    const [eventYear, setEventYear] = useState(String(new Date().getFullYear()));  // 出来事の記録の表示年（'all' = すべて）
 
     // 他の端末で保存された内容は、編集中でなければ取り込む
     useEffect(() => {
@@ -4948,6 +4949,20 @@ const AiSettingsPage = ({ stores, aiSettings }) => {
     const events = useMemo(
         () => [...(aiSettings.events || [])].sort((a, b) => (b.date || '').localeCompare(a.date || '')),
         [aiSettings.events]
+    );
+
+    // 出来事の記録を年ごとに切り替えて見る。日付なしの記録は毎回AIに渡るので、どの年にも表示する
+    const eventYearOptions = useMemo(() => {
+        const counts = {};
+        events.forEach(e => { if (e.date) { const y = e.date.slice(0, 4); counts[y] = (counts[y] || 0) + 1; } });
+        const thisYear = String(new Date().getFullYear());
+        if (!counts[thisYear]) counts[thisYear] = 0;
+        if (!counts[eventYear] && eventYear !== 'all') counts[eventYear] = 0;
+        return Object.keys(counts).sort((a, b) => b.localeCompare(a)).map(y => ({ year: y, count: counts[y] }));
+    }, [events, eventYear]);
+    const visibleEvents = useMemo(
+        () => eventYear === 'all' ? events : events.filter(e => !e.date || e.date.startsWith(eventYear)),
+        [events, eventYear]
     );
 
     const handleSavePolicy = async () => {
@@ -4975,6 +4990,7 @@ const AiSettingsPage = ({ stores, aiSettings }) => {
         try {
             const event = { id: String(Date.now()), date: newEvent.date, store: newEvent.store, note: newEvent.note.trim(), exclude: newEvent.exclude };
             await saveAiSettings({ events: [...(aiSettings.events || []), event] });
+            if (event.date && eventYear !== 'all') setEventYear(event.date.slice(0, 4));  // 追加した年を表示する
             setNewEvent({ date: '', store: '', note: '', exclude: false });
             showMessage('success', '出来事を追加しました。');
         } catch (error) {
@@ -5072,10 +5088,21 @@ const AiSettingsPage = ({ stores, aiSettings }) => {
                     この日を集計から除外する（催事など、通常の営業と比べられない日）
                 </label>
                 <p className="mt-2 text-xs text-gray-500">除外にチェックした日は、AIに渡す集計に「その日を除いた数字」が追加され、売上予測の基準からも外れます。日付を空にすると、期間に関係なく毎回AIに渡されます。数日続く出来事は、初日の日付で「〜◯日まで」と内容に書いてください。</p>
+                {events.length > 0 && (
+                    <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+                        <label htmlFor="event-year" className="font-medium text-gray-700">表示する年</label>
+                        <select id="event-year" value={eventYear} onChange={(e) => setEventYear(e.target.value)} className="p-2 border border-gray-300 rounded-md shadow-sm">
+                            {eventYearOptions.map(o => <option key={o.year} value={o.year}>{o.year}年（{o.count}件）</option>)}
+                            <option value="all">すべて（{events.length}件）</option>
+                        </select>
+                    </div>
+                )}
                 {events.length === 0 ? (
                     <p className="mt-4 text-sm text-gray-500">まだ記録がありません。</p>
+                ) : visibleEvents.length === 0 ? (
+                    <p className="mt-4 text-sm text-gray-500">{eventYear}年の記録はありません。</p>
                 ) : (
-                    <div className="mt-4 overflow-x-auto">
+                    <div className="mt-2 overflow-x-auto">
                         <table className="min-w-full text-sm">
                             <thead>
                                 <tr className="bg-gray-100 text-gray-700">
@@ -5086,7 +5113,7 @@ const AiSettingsPage = ({ stores, aiSettings }) => {
                                 </tr>
                             </thead>
                             <tbody>
-                                {events.map(event => (
+                                {visibleEvents.map(event => (
                                     <tr key={event.id} className="border-b">
                                         <td className="px-3 py-2 whitespace-nowrap">{event.date ? formatDateWithWeekday(event.date) : '日付なし'}</td>
                                         <td className="px-3 py-2 whitespace-nowrap">{event.store || '全店'}</td>
