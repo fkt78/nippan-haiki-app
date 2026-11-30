@@ -7,6 +7,8 @@
  *   ・曜日別の数字
  *   ・時間帯（忙しい時間・朝昼夕深夜の客数の変化）
  *   ・「気づき」… 数字から決まった規則で書き出す（AIは使わない。数字に無いことは書かない）
+ *   ・アプリの「AI設定」で登録した特別な日を、曜日別の表と気づきに出す。
+ *     前年の比べる日が普段より大きくずれていた日も注意として出す
  * 宛先は日報メールと同じ（To＝持ち主、BCC＝アプリで選んだ役職の在職者）。
  * 試しは sendTestWeeklyReport()（持ち主にだけ送る）。
  */
@@ -66,22 +68,24 @@ function sendWeeklyReport(endStr, toEveryone) {
     const stores = resolveStores();
     const firstStr = addDays(endStr, -(WEEKLY.TREND_WEEKS * 7 - 1));
     const cyDates = dateRange(firstStr, endStr);
-    const lyDates = cyDates.map(d => addDays(d, -364));
+    // 前年側は、前年の比べる日の前後2週も見るため、2週先の分まで読む
+    const lyKeys = dateRange(firstStr, addDays(endStr, 14));
+    const lyDates = lyKeys.map(d => addDays(d, -364));
     const reqs = [];
     stores.forEach(s => {
         cyDates.forEach(d => reqs.push([CONFIG.NHK_PROJECT, `${CONFIG.NHK_REPORTS}/${d}_${s.name}`]));
         lyDates.forEach(d => reqs.push([CONFIG.NHK_PROJECT, `${CONFIG.NHK_REPORTS}/${d}_${s.name}`]));
     });
     const docs = fsGetMany(reqs);
-    const n = cyDates.length;
+    const n = cyDates.length, m = lyKeys.length;
     const inputs = stores.map((s, i) => {
-        const base = i * n * 2;
+        const base = i * (n + m);
         const cy = {}, ly = {};
         cyDates.forEach((d, j) => { const x = docs[base + j]; if (x) cy[d] = fsDecodeDoc(x); });
-        lyDates.forEach((d, j) => { const x = docs[base + n + j]; if (x) ly[cyDates[j]] = fsDecodeDoc(x); });   // 今年の日付で引けるようにする
+        lyKeys.forEach((d, j) => { const x = docs[base + n + j]; if (x) ly[d] = fsDecodeDoc(x); });   // 今年の日付で引けるようにする
         return { name: s.name, cy, ly };
     });
-    const report = buildWeeklyReport(endStr, inputs);
+    const report = buildWeeklyReport(endStr, inputs, loadEvents());
     const msg = { to: mailTo(), subject: report.subject, htmlBody: report.html, body: report.text, name: '日販廃棄アプリ' };
     if (toEveryone) {
         const r = resolveRecipients();
@@ -172,7 +176,7 @@ function hourlyOf(dates, get) {
     };
 }
 
-function analyzeWeekStore(endStr, input) {
+function analyzeWeekStore(endStr, input, events) {
     const week = dateRange(addDays(endStr, -6), endStr);
     const prevWeek = week.map(d => addDays(d, -7));
     const cy = d => dayFigures(input.cy[d]);
@@ -206,8 +210,12 @@ function analyzeWeekStore(endStr, input) {
     // 曜日別
     a.days = week.map(d => {
         const x = cy(d), y = ly(d);
+        const neighbors = LY_NEIGHBOR_OFFSETS.map(k => { const z = ly(addDays(d, k)); return z ? z.sales : null; });
         return {
             date: d, x, y,
+            events: eventNotes(events, d, input.name),
+            lyEvents: eventNotes(events, addDays(d, -364), input.name),
+            lyOdd: lyOddness(y ? y.sales : null, neighbors),
             spend: x && x.sales !== null && x.customers ? x.sales / x.customers : null,
             lyRatio: x && y && x.sales !== null && y.sales ? x.sales / y.sales : null,
             wasteRate: x && x.wasteTotal !== null && x.sales ? x.wasteTotal / x.sales : null,
@@ -261,24 +269,40 @@ function weeklyInsights(a) {
         });
         if (best) out.push(`${best.label}の客数が前年同曜比 ${best.r > 0 ? '+' : '−'}${Math.abs(best.r * 100).toFixed(1)}% と、時間帯の中で一番大きく${best.r > 0 ? '伸びました' : '減りました'}。`);
     }
-    // 弱かった曜日
+    // 弱かった曜日（理由が分かるものは添える）
     const withRatio = a.days.filter(d => d.lyRatio !== null);
     if (withRatio.length >= 3) {
         const low = withRatio.reduce((m, d) => d.lyRatio < m.lyRatio ? d : m);
         if (low.lyRatio < 0.95) {
             const w = low.x && low.x.weather;
-            const rain = w && typeof w.precipitation === 'number' && w.precipitation >= 1 ? `（${weatherText(w)}）` : '';
-            out.push(`${dateLabel(low.date)} は前年同曜比 ${fmtPct(low.lyRatio)} と、週の中で一番弱い日でした${rain}。`);
+            const why = [];
+            if (w && typeof w.precipitation === 'number' && w.precipitation >= 1) why.push(weatherText(w));
+            if (low.lyEvents.length) why.push(`前年のこの日は ${low.lyEvents.join('・')}`);
+            if (low.lyOdd && low.lyOdd.r > 0) why.push('前年のこの日が普段より高かった');
+            out.push(`${dateLabel(low.date)} は前年同曜比 ${fmtPct(low.lyRatio)} と、週の中で一番弱い日でした${why.length ? `（${why.join('／')}）` : ''}。`);
         }
     }
+    // 特別な日（今年）
+    const evDays = a.days.filter(d => d.events.length);
+    if (evDays.length) {
+        out.push(`特別な日：${evDays.map(d => `${dateLabel(d.date)} ${d.events.join('・')}（前年同曜比 ${d.lyRatio === null ? '－' : fmtPct(d.lyRatio)}）`).join('／')}。`);
+    }
+    // 前年の比べる日が特別だった日・普段からずれていた日
+    const lyNotes = a.days.filter(d => d.lyEvents.length || d.lyOdd).map(d => {
+        const why = [];
+        if (d.lyEvents.length) why.push(d.lyEvents.join('・'));
+        if (d.lyOdd) why.push(`前後の同じ曜日より ${Math.abs(d.lyOdd.r * 100).toFixed(0)}% ${d.lyOdd.r < 0 ? '低い' : '高い'}`);
+        return `${dateLabel(d.date)}（前年 ${dateLabel(addDays(d.date, -364))}：${why.join('／')}）`;
+    });
+    if (lyNotes.length) out.push(`前年の比べる日がふだんと違うため、前年比は割り引いて見てください：${lyNotes.join('、')}。`);
     const negDays = dateRange(addDays(a.week[6], -34), a.week[6]).filter(d => { const x = dayFigures(a.cyDocs[d]); return x && x.waste.some(v => v !== null && v < -10000); });
     if (negDays.length) out.push(`${negDays.map(dateLabel).join('・')} に1万円を超えるマイナスの廃棄・値下げが入っています。廃棄率の比較が実際とずれている可能性があります。`);
     if (a.missingDays.length) out.push(`${a.missingDays.map(dateLabel).join('・')} は日販が未入力のため、集計に入っていません。`);
     return out;
 }
 
-function buildWeeklyReport(endStr, inputs) {
-    const stores = inputs.map(i => analyzeWeekStore(endStr, i));
+function buildWeeklyReport(endStr, inputs, events) {
+    const stores = inputs.map(i => analyzeWeekStore(endStr, i, events));
     const startStr = addDays(endStr, -6);
     const range = `${dateLabel(startStr)}〜${dateLabel(endStr)}`;
     const tot = { sales: 0, customers: 0, cmpSales: 0, lySales: 0, cmpCustomers: 0, lyCustomers: 0, storeCount: 0 };
@@ -336,8 +360,9 @@ function buildWeeklyStoreHtml(s) {
     }
 
     // 曜日別
+    const hasMemo = s.days.some(d => d.events.length || d.lyEvents.length || d.lyOdd);
     h.push(`<p style="font-weight:600;font-size:13px;margin:14px 0 6px;">曜日別</p>`);
-    h.push(`<table style="${CSS.table}"><tr><th style="${CSS.th}">日</th><th style="${CSS.thNum}">売上</th><th style="${CSS.thNum}">前年同曜比</th><th style="${CSS.thNum}">客数</th><th style="${CSS.thNum}">客単価</th><th style="${CSS.thNum}">廃棄率</th><th style="${CSS.th}">天気</th></tr>`);
+    h.push(`<table style="${CSS.table}"><tr><th style="${CSS.th}">日</th><th style="${CSS.thNum}">売上</th><th style="${CSS.thNum}">前年同曜比</th><th style="${CSS.thNum}">客数</th><th style="${CSS.thNum}">客単価</th><th style="${CSS.thNum}">廃棄率</th><th style="${CSS.th}">天気</th>${hasMemo ? `<th style="${CSS.th}">特別な日・注意</th>` : ''}</tr>`);
     s.days.forEach(d => {
         const x = d.x;
         h.push(`<tr><td style="${CSS.td}">${esc(dateLabel(d.date))}</td>` +
@@ -346,7 +371,8 @@ function buildWeeklyStoreHtml(s) {
             `<td style="${CSS.tdNum}">${x && x.customers !== null ? fmtInt(x.customers) + '人' : '－'}</td>` +
             `<td style="${CSS.tdNum}">${d.spend === null ? '－' : fmtYen(Math.round(d.spend))}</td>` +
             `<td style="${CSS.tdNum}">${d.wasteRate === null ? '－' : fmtPct(d.wasteRate, 2)}</td>` +
-            `<td style="${CSS.td}">${esc(weatherText(x && x.weather))}</td></tr>`);
+            `<td style="${CSS.td}">${esc(weatherText(x && x.weather))}</td>` +
+            (hasMemo ? `<td style="${CSS.td}white-space:normal;min-width:150px;"><span style="${CSS.small}">${dayMemoHtml(d) || '－'}</span></td>` : '') + '</tr>');
     });
     h.push('</table>');
 
@@ -392,6 +418,14 @@ function buildWeeklyStoreHtml(s) {
     });
     h.push('</table>');
     return h.join('\n');
+}
+
+function dayMemoHtml(d) {
+    return [
+        ...d.events.map(t => `📌 ${esc(t)}`),
+        ...d.lyEvents.map(t => `前年：${esc(t)}`),
+        ...(d.lyOdd ? [`⚠️ 前年が普段より${d.lyOdd.r < 0 ? '低い' : '高い'}日（${Math.abs(d.lyOdd.r * 100).toFixed(0)}%）`] : []),
+    ].join('<br>');
 }
 
 /** 直近4週の「週あたり」平均（項目 i） */
