@@ -215,7 +215,7 @@ function analyzeWeekStore(endStr, input, events) {
             date: d, x, y,
             events: eventNotes(events, d, input.name),
             lyEvents: eventNotes(events, addDays(d, -364), input.name),
-            lyOdd: lyOddness(y ? y.sales : null, neighbors),
+            lyOdd: x && x.sales !== null ? lyOddness(y ? y.sales : null, neighbors) : null,
             spend: x && x.sales !== null && x.customers ? x.sales / x.customers : null,
             lyRatio: x && y && x.sales !== null && y.sales ? x.sales / y.sales : null,
             wasteRate: x && x.wasteTotal !== null && x.sales ? x.wasteTotal / x.sales : null,

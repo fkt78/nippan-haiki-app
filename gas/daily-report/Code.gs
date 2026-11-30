@@ -346,7 +346,8 @@ function analyzeStore(input) {
     a.lySales = numOrNull(ly.sales);
     a.lyCustomers = numOrNull(ly.customers);
     a.lySpend = (a.lySales !== null && a.lyCustomers) ? a.lySales / a.lyCustomers : null;
-    a.lyOdd = lyOddness(a.lySales, input.lyNeighborSales);
+    // 前年比が出ない日（今年の日販が未入力）は、注意も出さない
+    a.lyOdd = a.sales !== null ? lyOddness(a.lySales, input.lyNeighborSales) : null;
     a.waste = WASTE_FIELDS.map(f => ({ label: f.label, value: numOrNull(d[f.key]) }));
     a.hasWaste = a.waste.some(w => w.value !== null);
     a.wasteTotal = a.hasWaste ? a.waste.reduce((s, w) => s + (w.value || 0), 0) : null;
