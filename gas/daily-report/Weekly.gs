@@ -278,7 +278,7 @@ function weeklyInsights(a) {
             const why = [];
             if (w && typeof w.precipitation === 'number' && w.precipitation >= 1) why.push(weatherText(w));
             if (low.lyEvents.length) why.push(`前年のこの日は ${low.lyEvents.join('・')}`);
-            if (low.lyOdd && low.lyOdd.r > 0) why.push('前年のこの日が普段より高かった');
+            if (low.lyOdd && low.lyOdd.r > 0) why.push(`前年のこの日が売れすぎた日だった。ふだんの${dowJa(low.date)}曜と比べると 約${fmtPct(usualRatio(low.lyOdd, low.x.sales), 0)}`);
             out.push(`${dateLabel(low.date)} は前年同曜比 ${fmtPct(low.lyRatio)} と、週の中で一番弱い日でした${why.length ? `（${why.join('／')}）` : ''}。`);
         }
     }
@@ -291,7 +291,7 @@ function weeklyInsights(a) {
     const lyNotes = a.days.filter(d => d.lyEvents.length || d.lyOdd).map(d => {
         const why = [];
         if (d.lyEvents.length) why.push(d.lyEvents.join('・'));
-        if (d.lyOdd) why.push(`前後の同じ曜日より ${Math.abs(d.lyOdd.r * 100).toFixed(0)}% ${d.lyOdd.r < 0 ? '低い' : '高い'}`);
+        if (d.lyOdd) why.push(`ふだんの${dowJa(d.date)}曜より ${Math.abs(d.lyOdd.r * 100).toFixed(0)}% ${d.lyOdd.r < 0 ? '少ない' : '多い'}、${oddKind(d.lyOdd)}。前年同曜比は ${d.lyRatio === null ? '－' : fmtPct(d.lyRatio)}、ふだんの${dowJa(d.date)}曜と比べると 約${fmtPct(usualRatio(d.lyOdd, d.x.sales), 0)}`);
         return `${dateLabel(d.date)}（前年 ${dateLabel(addDays(d.date, -364))}：${why.join('／')}）`;
     });
     if (lyNotes.length) out.push(`前年の比べる日がふだんと違うため、前年比は割り引いて見てください：${lyNotes.join('、')}。`);
@@ -424,7 +424,7 @@ function dayMemoHtml(d) {
     return [
         ...d.events.map(t => `📌 ${esc(t)}`),
         ...d.lyEvents.map(t => `前年：${esc(t)}`),
-        ...(d.lyOdd ? [`⚠️ 前年が普段より${d.lyOdd.r < 0 ? '低い' : '高い'}日（${Math.abs(d.lyOdd.r * 100).toFixed(0)}%）`] : []),
+        ...(d.lyOdd ? [`⚠️ 前年が${oddKind(d.lyOdd)}（ふだん比 約${fmtPct(usualRatio(d.lyOdd, d.x.sales), 0)}）`] : []),
     ].join('<br>');
 }
 

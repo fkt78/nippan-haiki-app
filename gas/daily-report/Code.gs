@@ -314,8 +314,27 @@ function lyOddness(lySales, neighborSales) {
     return Math.abs(r) >= CONFIG.LY_ODD_RATIO ? { base: Math.round(base), r } : null;
 }
 
-function oddnessText(odd) {
-    return `前年の比べる日は、前後の同じ曜日の平均（${fmtYen(odd.base)}）より ${Math.abs(odd.r * 100).toFixed(0)}% ${odd.r < 0 ? '低い' : '高い'}日でした。前年比が実際より${odd.r < 0 ? '高く' : '低く'}出ています`;
+/** 'YYYY-MM-DD' の曜日（'月' など） */
+function dowJa(s) { return '日月火水木金土'[new Date(parseYmd(s)).getUTCDay()]; }
+
+/** 「売れすぎた日」「売れなかった日」 */
+function oddKind(odd) { return odd.r < 0 ? '売れなかった日' : '売れすぎた日'; }
+
+/** ふだんの同じ曜日（前年の前後2週の平均）と比べた今年の比率。今年が未入力なら null */
+function usualRatio(odd, sales) { return (sales === null || sales === undefined || !odd.base) ? null : sales / odd.base; }
+
+/**
+ * 日報の「前年比の注意」の文。
+ * 例：去年の比べる日（640,000円）は、ふだんの月曜（平均 527,500円）より 21% 多い、売れすぎた日でした。
+ *     前年比は 100.0% ですが、ふだんの月曜と比べると 約121% です。
+ */
+function oddnessText(odd, dateStr, sales, lySales) {
+    const dow = dowJa(dateStr);
+    const pct = Math.abs(odd.r * 100).toFixed(0);
+    const u = usualRatio(odd, sales);
+    const head = `去年の比べる日（${fmtYen(lySales)}）は、ふだんの${dow}曜（平均 ${fmtYen(odd.base)}）より ${pct}% ${odd.r < 0 ? '少ない' : '多い'}、${oddKind(odd)}でした。`;
+    if (u === null || !lySales) return head;
+    return `${head}前年比は ${fmtPct(sales / lySales)} ですが、ふだんの${dow}曜と比べると 約${fmtPct(u, 0)} です。`;
 }
 
 /**
@@ -395,7 +414,7 @@ function buildReport(dateStr, inputs, imported, events) {
     const special = {
         today: groupByStore([].concat(...stores.map(s => s.events.map(t => ({ store: s.name, text: t })))), names),
         ly: groupByStore([].concat(...stores.map(s => s.lyEvents.map(t => ({ store: s.name, text: t })))), names),
-        odd: stores.filter(s => s.lyOdd).map(s => `${shortName(s.name)}：${oddnessText(s.lyOdd)}（前年 ${fmtYen(s.lySales)}）。`),
+        odd: stores.filter(s => s.lyOdd).map(s => `${shortName(s.name)}：${oddnessText(s.lyOdd, dateStr, s.sales, s.lySales)}`),
     };
     // 合計は、日販と客数がそろっている店だけで出す（未入力の店があっても他の店の合計は見られるように）
     const complete = stores.filter(s => s.sales !== null && s.customers !== null);
@@ -505,7 +524,8 @@ function buildHtml(dateStr, lyStr, stores, total, imported, special) {
         ].join('<br>') || '－'}</span>`)));
     }
     h.push(row('日販', stores.map(s => `${fmtYen(s.sales)}<br><span style="${CSS.small}">${ratioHtml(s.sales, s.lySales)}</span>` +
-        (s.lyOdd ? `<br><span style="${CSS.small}">⚠️ 前年が普段より${s.lyOdd.r < 0 ? '低い' : '高い'}日</span>` : ''))));
+        (s.lyOdd ? `<br><span style="${CSS.small}">⚠️ 前年が${oddKind(s.lyOdd)}` +
+            (usualRatio(s.lyOdd, s.sales) !== null ? `<br>ふだん比 約${fmtPct(usualRatio(s.lyOdd, s.sales), 0)}` : '') + '</span>' : ''))));
     h.push(row('客数', stores.map(s => `${s.customers === null ? '－' : fmtInt(s.customers) + '人'}<br><span style="${CSS.small}">${ratioHtml(s.customers, s.lyCustomers)}</span>`)));
     h.push(row('客単価', stores.map(s => `${s.spend === null ? '－' : fmtInt(Math.round(s.spend)) + '円'}<br><span style="${CSS.small}">${ratioHtml(s.spend, s.lySpend)}</span>`)));
     WASTE_FIELDS.forEach((f, idx) => {
