@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { APP_VERSION, BUILD_TIME, formatBuildTime } from './version.js';
 import { initializeApp } from 'firebase/app';
 import { getAuth, onAuthStateChanged, signInAnonymously } from 'firebase/auth';
-import { getFirestore, collection, doc, getDoc, getDocs, setDoc, writeBatch, onSnapshot, query, where, Timestamp, limit, documentId, deleteField } from 'firebase/firestore';
+import { getFirestore, collection, doc, addDoc, getDoc, getDocs, setDoc, writeBatch, onSnapshot, query, where, Timestamp, limit, documentId, deleteField } from 'firebase/firestore';
 import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend, ArcElement, PointElement, LineElement } from 'chart.js';
 import zoomPlugin from 'chartjs-plugin-zoom';
 import { Line, Doughnut } from 'react-chartjs-2';
@@ -979,56 +979,108 @@ const NippoInputPage = ({ stores, employees }) => {
     );
 };
 
+// 廃棄入力の保存記録（押した結果を残し、「押したが失敗」と「押していない」を区別できるようにする）
+const saveLogsPath = `${appBasePath}/save_logs`;
+const writeSaveLog = async (entry) => {
+    try {
+        await addDoc(collection(db, saveLogsPath), {
+            page: 'haiki',
+            ...entry,
+            at: Timestamp.now(),
+            online: typeof navigator !== 'undefined' ? navigator.onLine : null,
+            userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+            appVersion: APP_VERSION,
+        });
+    } catch (error) {
+        // 記録に失敗しても入力の邪魔はしない
+        console.error('保存記録の書き込みに失敗しました:', error);
+    }
+};
+
+const EMPTY_WASTE_FORM = { waste_product: '', waste_owner_8: '', waste_owner_10: '', waste_promo_8: '', waste_promo_10: '' };
+const formatTimestampJa = (ts) => {
+    if (!ts || typeof ts.toDate !== 'function') return '';
+    const d = ts.toDate();
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+const wasteSummaryText = (values) => HAIKI_WASTE_FIELDS
+    .map(f => `${f.label} ${Number(values[f.key] || 0).toLocaleString('ja-JP')}円`)
+    .join(' / ');
+
 const HaikiInputPage = ({ stores, employees }) => {
     const [date, setDate] = useState(getLocalDateString(new Date()));
     const [storeName, setStoreName] = useState('');
     const [inputBy, setInputBy] = useState('');
-    const [formData, setFormData] = useState({ waste_product: '', waste_owner_8: '', waste_owner_10: '', waste_promo_8: '', waste_promo_10: '' });
+    const [formData, setFormData] = useState(EMPTY_WASTE_FORM);
     const [weatherData, setWeatherData] = useState(null);
     const [isWeatherLoading, setIsWeatherLoading] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const [message, setMessage] = useState('');
+    // 選んだ店・日付の保存状況 { state: 'loading' | 'saved' | 'none' | 'error', by, at, values }
+    const [savedStatus, setSavedStatus] = useState(null);
+    // 店・日付を選んでから手で入力した項目。読み込みが後から終わっても、これらは上書きしない
+    const touchedRef = useRef(new Set());
+
+    const toStatus = (data) => {
+        if (!data || !HAIKI_WASTE_FIELDS.some(f => data[f.key] != null)) return { state: 'none' };
+        return { state: 'saved', by: data.inputBy_waste || '', at: data.updatedAt_waste || null, values: data };
+    };
 
     useEffect(() => {
         // 日付・店舗を素早く切り替えたとき、古い読み込み結果で画面を上書きしないためのフラグ
         let cancelled = false;
-        const processDateChange = async () => {
-            if (!date) return;
+        touchedRef.current = new Set();
+        setMessage('');
+        if (!date) return;
 
-            setIsWeatherLoading(true);
-            setWeatherData(null);
-
-            const weather = await fetchWeatherForDate(date);
+        setIsWeatherLoading(true);
+        setWeatherData(null);
+        fetchWeatherForDate(date).then(weather => {
             if (cancelled) return;
             setWeatherData(weather);
             setIsWeatherLoading(false);
-            
-            if (storeName) {
-                const docId = `${date}_${storeName}`;
-                const docRef = doc(db, dailyReportsPath, docId);
-                const docSnap = await getDoc(docRef);
-                if (cancelled) return;
-                if (docSnap.exists()) { 
-                    const data = docSnap.data();
-                    setFormData({ waste_product: data.waste_product || '', waste_owner_8: data.waste_owner_8 || '', waste_owner_10: data.waste_owner_10 || '', waste_promo_8: data.waste_promo_8 || '', waste_promo_10: data.waste_promo_10 || '' });
-                } else { 
-                    setFormData({ waste_product: '', waste_owner_8: '', waste_owner_10: '', waste_promo_8: '', waste_promo_10: '' });
-                }
-            } else {
-                setFormData({ waste_product: '', waste_owner_8: '', waste_owner_10: '', waste_promo_8: '', waste_promo_10: '' });
-            }
-        };
-        
-        processDateChange();
+        });
+
+        if (!storeName) {
+            setFormData(EMPTY_WASTE_FORM);
+            setSavedStatus(null);
+            return () => { cancelled = true; };
+        }
+        setSavedStatus({ state: 'loading' });
+        getDoc(doc(db, dailyReportsPath, `${date}_${storeName}`)).then(docSnap => {
+            if (cancelled) return;
+            const data = docSnap.exists() ? docSnap.data() : null;
+            setFormData(prev => {
+                const next = { ...prev };
+                HAIKI_WASTE_FIELDS.forEach(({ key }) => {
+                    if (touchedRef.current.has(key)) return;   // 読み込み中に入れた数字は消さない
+                    next[key] = data && data[key] != null ? data[key] : '';
+                });
+                return next;
+            });
+            setSavedStatus(toStatus(data));
+        }).catch(error => {
+            if (cancelled) return;
+            console.error('保存状況の読み込みに失敗しました:', error);
+            setSavedStatus({ state: 'error' });
+        });
         return () => { cancelled = true; };
     }, [date, storeName]);
+
+    const handleFieldChange = (key) => (e) => {
+        touchedRef.current.add(key);
+        const value = e.target.value;
+        setFormData(prev => ({ ...prev, [key]: value }));
+    };
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         setIsLoading(true); setMessage('');
+        const logBase = { store: storeName, date, inputBy, entered: { ...formData } };
         if (!date || !storeName || !inputBy) {
             setMessage({ type: 'error', text: '日付、店舗、入力者を選択してください。' });
             setIsLoading(false);
+            writeSaveLog({ ...logBase, result: 'validation', reason: '日付・店舗・入力者が未選択' });
             return;
         }
         const wasteKeys = HAIKI_WASTE_FIELDS.map(f => f.key);
@@ -1036,14 +1088,17 @@ const HaikiInputPage = ({ stores, employees }) => {
         if (enteredKeys.length === 0) {
             setMessage({ type: 'error', text: '廃棄・値下げの金額を1項目以上入力してください。' });
             setIsLoading(false);
+            writeSaveLog({ ...logBase, result: 'validation', reason: '金額が空欄' });
             return;
         }
         if (enteredKeys.some(key => isNaN(Number(formData[key])))) {
             setMessage({ type: 'error', text: '金額は半角の数値で入力してください。' });
             setIsLoading(false);
+            writeSaveLog({ ...logBase, result: 'validation', reason: '数値でない金額' });
             return;
         }
         const docId = `${date}_${storeName}`;
+        const label = saveButtonLabel('廃棄', storeName, date).replace(/を保存$/, '');
         try {
             const docRef = doc(db, dailyReportsPath, docId);
             const payload = {
@@ -1070,39 +1125,67 @@ const HaikiInputPage = ({ stores, employees }) => {
             const prevSnap = await getDoc(doc(db, dailyReportsPath, `${prevDate}_${storeName}`));
             const labels = Object.fromEntries(HAIKI_WASTE_FIELDS.map(f => [f.key, f.label]));
             const warnings = checkWasteBeforeSave(finalValues, prevSnap.exists() ? prevSnap.data() : null, labels);
-            if (warnings.length > 0 && !window.confirm(`${saveButtonLabel('廃棄', storeName, date).replace(/を保存$/, '')}\n\n${warnings.join('\n')}\n\nこのまま保存しますか？`)) {
-                setMessage({ type: 'error', text: '保存を取りやめました。数字を確認してください。' });
+            if (warnings.length > 0 && !window.confirm(`${label}\n\n${warnings.join('\n')}\n\nこのまま保存しますか？`)) {
+                setMessage({ type: 'error', text: `${label} の廃棄は保存していません（確認画面で取りやめました）。数字を確認して、もう一度「保存」を押してください。` });
+                writeSaveLog({ ...logBase, result: 'cancel', warnings });
                 return;
             }
-             if (weatherData) {
+            if (weatherData) {
                 payload.weather = weatherData;
             }
 
             await setDoc(docRef, payload, { merge: true });
-            setMessage({ type: 'success', text: '廃棄データを保存しました！' });
-            setFormData({ waste_product: '', waste_owner_8: '', waste_owner_10: '', waste_promo_8: '', waste_promo_10: '' });
+            setMessage({ type: 'success', text: `${label} の廃棄を保存しました。`, detail: wasteSummaryText(finalValues) });
+            setSavedStatus({ state: 'saved', by: inputBy, at: payload.updatedAt_waste, values: finalValues });
+            writeSaveLog({ ...logBase, result: 'success', saved: finalValues });
+            touchedRef.current = new Set();
+            setFormData(EMPTY_WASTE_FORM);
             setInputBy('');
-        } catch (error) { 
-            setMessage({ type: 'error', text: `エラー: ${error.message}` }); 
-        } finally { 
-            setIsLoading(false); 
-            setTimeout(() => setMessage(''), 4000); 
+        } catch (error) {
+            setMessage({ type: 'error', text: `${label} の廃棄は保存できませんでした。電波を確認して、もう一度「保存」を押してください。（${error.message}）` });
+            writeSaveLog({ ...logBase, result: 'error', error: String(error && (error.code || error.message) || error) });
+        } finally {
+            setIsLoading(false);
         }
     };
+
+    const shortStore = storeName.replace(/^伊賀/, '').replace(/^平野/, '');
     return (
         <div>
             <h1 className="text-3xl font-bold text-gray-800 mb-6">廃棄・値下げ入力</h1>
             <form onSubmit={handleSubmit} className="bg-white p-8 rounded-lg shadow max-w-4xl mx-auto space-y-6">
                 <BasicInfoSelectors date={date} setDate={setDate} storeName={storeName} setStoreName={setStoreName} stores={stores} inputBy={inputBy} setInputBy={setInputBy} employees={employees} weatherData={weatherData} isWeatherLoading={isWeatherLoading} />
+                {savedStatus && (
+                    <div data-testid="haiki-saved-status" className={`p-3 rounded-lg border text-sm ${savedStatus.state === 'saved' ? 'bg-green-50 border-green-300 text-green-800' : savedStatus.state === 'none' ? 'bg-yellow-50 border-yellow-300 text-yellow-800' : 'bg-gray-50 border-gray-300 text-gray-600'}`}>
+                        {savedStatus.state === 'loading' && '保存状況を確認しています…'}
+                        {savedStatus.state === 'error' && '保存状況を読み込めませんでした（電波を確認してください）。'}
+                        {savedStatus.state === 'none' && <><span className="font-bold">{shortStore} のこの日の廃棄は、まだ保存されていません。</span></>}
+                        {savedStatus.state === 'saved' && (
+                            <>
+                                <span className="font-bold">✅ {shortStore} のこの日の廃棄は保存済みです</span>
+                                {(savedStatus.by || savedStatus.at) && <span>（{savedStatus.by}{savedStatus.by && savedStatus.at ? '・' : ''}{formatTimestampJa(savedStatus.at)}）</span>}
+                                <div className="mt-1">{wasteSummaryText(savedStatus.values)}</div>
+                            </>
+                        )}
+                    </div>
+                )}
                 <div className="border-t pt-6 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
-                    <InputField label="商品廃棄" name="waste_product" value={formData.waste_product} onChange={(e) => setFormData({...formData, waste_product: e.target.value})} type="text" inputMode="decimal" />
-                    <InputField label="オーナー値下げ (8%)" name="waste_owner_8" value={formData.waste_owner_8} onChange={(e) => setFormData({...formData, waste_owner_8: e.target.value})} type="text" inputMode="decimal" />
-                    <InputField label="オーナー値下げ (10%)" name="waste_owner_10" value={formData.waste_owner_10} onChange={(e) => setFormData({...formData, waste_owner_10: e.target.value})} type="text" inputMode="decimal" />
-                    <InputField label="販促値下げ (8%)" name="waste_promo_8" value={formData.waste_promo_8} onChange={(e) => setFormData({...formData, waste_promo_8: e.target.value})} type="text" inputMode="decimal" />
-                    <InputField label="販促値下げ (10%)" name="waste_promo_10" value={formData.waste_promo_10} onChange={(e) => setFormData({...formData, waste_promo_10: e.target.value})} type="text" inputMode="decimal" />
+                    <InputField label="商品廃棄" name="waste_product" value={formData.waste_product} onChange={handleFieldChange('waste_product')} type="text" inputMode="decimal" />
+                    <InputField label="オーナー値下げ (8%)" name="waste_owner_8" value={formData.waste_owner_8} onChange={handleFieldChange('waste_owner_8')} type="text" inputMode="decimal" />
+                    <InputField label="オーナー値下げ (10%)" name="waste_owner_10" value={formData.waste_owner_10} onChange={handleFieldChange('waste_owner_10')} type="text" inputMode="decimal" />
+                    <InputField label="販促値下げ (8%)" name="waste_promo_8" value={formData.waste_promo_8} onChange={handleFieldChange('waste_promo_8')} type="text" inputMode="decimal" />
+                    <InputField label="販促値下げ (10%)" name="waste_promo_10" value={formData.waste_promo_10} onChange={handleFieldChange('waste_promo_10')} type="text" inputMode="decimal" />
                 </div>
                 <div className="text-center"><button type="submit" disabled={isLoading || !inputBy || !storeName} className="w-full bg-blue-600 text-white font-bold py-3 px-6 rounded-lg shadow-md hover:bg-blue-700 disabled:bg-gray-400">{isLoading ? '保存中...' : saveButtonLabel('廃棄', storeName, date)}</button></div>
-                {message && <p className={`mt-4 text-center p-3 rounded-lg ${message.type === 'error' ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>{message.text}</p>}
+                {message && (
+                    <div role={message.type === 'error' ? 'alert' : 'status'} data-testid="haiki-save-message" className={`mt-4 p-4 rounded-lg border-2 flex items-start gap-3 ${message.type === 'error' ? 'bg-red-50 border-red-500 text-red-800' : 'bg-green-50 border-green-500 text-green-800'}`}>
+                        <div className="flex-1 text-left">
+                            <p className="text-lg font-bold">{message.type === 'error' ? '⚠️ ' : '✅ '}{message.text}</p>
+                            {message.detail && <p className="mt-1 text-sm">{message.detail}</p>}
+                        </div>
+                        <button type="button" onClick={() => setMessage('')} aria-label="閉じる" className="text-2xl leading-none px-2 opacity-60 hover:opacity-100">×</button>
+                    </div>
+                )}
             </form>
         </div>
     );
